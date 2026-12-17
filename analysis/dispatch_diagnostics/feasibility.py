@@ -7,8 +7,8 @@ or prove that a saved state was unavoidable.
 """
 import numpy as np
 
-from harl.envs.cascade_reservoir.data_loader import IDS
-from harl.envs.cascade_reservoir.dispatch_kernel import release_from_normalized_action
+from reservoir_rl.envs.cascade_reservoir.data_loader import IDS
+from reservoir_rl.envs.cascade_reservoir.dispatch_kernel import release_from_normalized_action
 
 
 CLASSIFICATION_DEFINITIONS = {
@@ -80,10 +80,13 @@ class _TransitionAnalysis:
         if key not in self.witnesses:
             actions = self.actions.copy()
             actions[i] = normalized
+            bounds = ('mapping_min', 'mapping_max') if self.physics.release_mapping_mode == 'csv' else (
+                'engineering_min_m3s', 'engineering_max_m3s')
             self.witnesses[key] = self.physics.transition(
                 self.row['storage_start'], self.row['external'], actions,
                 self.lower, self.upper, release_bounds=np.column_stack(
-                    (self.row['mapping_min'], self.row['mapping_max'])))
+                    (self.row[bounds[0]], self.row[bounds[1]])),
+                daily_storage_bounds=(self.row['daily_storage_lower_m3'], self.row['daily_storage_upper_m3']))
         witness = self.witnesses[key]
         if not np.isclose(witness['release'][i], expected_release, rtol=1e-10, atol=1e-7):
             raise DispatchDiagnosticError('Release candidate disagrees with full cascade physics')

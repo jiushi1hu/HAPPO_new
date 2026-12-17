@@ -10,7 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from harl.common.artifact_manifest import verify_artifact_manifest
+from reservoir_rl.common.artifact_manifest import verify_artifact_manifest
+from reservoir_rl.common.advantages import SYSTEM_BY_RESERVOIR
 
 
 VIOLATION_TERMS = ('ecological_flow',)
@@ -33,7 +34,7 @@ def learning_return_kind(payload):
     if not isinstance(objective, dict):
         raise ValueError('learning_objective must be a mapping')
     layout = objective.get('critic_reward_layout', payload.get('critic_reward_layout'))
-    if layout == 'system_reward':
+    if layout in ('system_reward', SYSTEM_BY_RESERVOIR):
         return 'common_system'
     if layout in ('system_value_mixed_actor_rewards', 'mixed_by_reservoir', 'mixed_by_reservoir_then_legacy_team'):
         return 'individual_mixed'

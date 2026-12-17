@@ -1,0 +1,63 @@
+# Five-year cascade HAPPO configuration.
+device:
+  torch_threads: 1
+train:
+  n_rollout_threads: 6  # One complete episode per independent worker and update.
+  episode_length: 1825  # Five 365-step source years; February 29 is omitted.
+  use_valuenorm: true
+  value_normalization: shared  # Centered mean/std. Alternatives: per_reservoir, native (std-only), none.
+  use_linear_lr_decay: false
+  use_proper_time_limits: true
+model:
+  # Every actor uses the same 22-feature local/upstream/downstream/system
+  # layout. The centralized critic receives the five observations concatenated
+  # in WDD/BHT/XLD/XJB/THR order (110 features).
+  # Flattened encoder [64, 128, 256] + one 256-unit hidden head.
+  # Actors and the critic build separate MLPs with this same layout.
+  hidden_sizes: [64, 128, 256, 256]
+  activation_func: relu
+  use_feature_normalization: false
+  hidden_layer_norm: false  # Appendix A.3 parameter budget.
+  initialization_method: orthogonal_
+  gain: 0.01
+  lr: 0.0005 #原来0.0003
+  critic_lr: 0.0005 #原来0.0003
+  opti_eps: 0.00001
+  weight_decay: 0
+  action_distribution: categorical
+  action_bins: 100
+algo:
+  critic_mode: per_reservoir  # per_reservoir, global or shared_v_per_a
+  learning_reward_source: individual_mixed  # system broadcasts Eq. (19) to all five critics
+  gamma: 0.995  # Discount for GAE, critic returns and return accounting; actor rows have no extra time weight.
+  gae_lambda: 0.95
+  gae_update_mode: recompute  # fixed_rollout freezes targets and clipping references during each update.
+  share_param: false
+  fixed_order: true
+  mask_inactive_factors: true
+  ppo_epoch: 10
+  critic_epoch: 10
+  actor_num_mini_batch: 6  # 1,825 joint transitions per minibatch.
+  critic_num_mini_batch: 6
+  clip_param: 0.2
+  use_clipped_value_loss: true
+  use_huber_loss: false
+  huber_delta: 10.0
+  value_loss_coef: 0.6 #原来1
+  use_max_grad_norm: true
+  max_grad_norm: 10
+  use_gae: true
+  use_policy_active_masks: true
+  action_aggregation: prod
+  entropy_coef: 0.016 #原来是0.001
+  advantage_normalization: none  # all_rows, active_rows, or none
+experiment:
+  collection_mode: five_year_parallel
+  validation_years: [2020, 2021, 2022, 2023, 2024]
+  evaluation_years: [1998, 1999, 1970, 1997, 2006]  # The 50 non-validation, non-evaluation source years are used for training.
+  evaluation_labels: [extremely_wet, wet, normal, dry, extremely_dry]
+  episode_mode: consecutive_training_window
+  window_sampling: coverage_balanced  # Approximate equal year-day exposure; uniform restores legacy draws.
+  episodes: 300  # Completed five-year episodes per seed; divisible by six workers (50 updates).
+  log_interval: 1  # Console reporting cadence in policy updates.
+  seeds: [10, 20, 30, 40, 50]

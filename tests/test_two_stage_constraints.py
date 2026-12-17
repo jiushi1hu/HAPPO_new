@@ -8,13 +8,13 @@ import unittest
 import numpy as np
 import yaml
 
-from harl.envs.cascade_reservoir.action_diagnostics import CorrectionDiagnostics
-from harl.envs.cascade_reservoir.batched_physics import batched_transition
-from harl.envs.cascade_reservoir.data_loader import CascadeData, IDS
-from harl.envs.cascade_reservoir.episodes import episode_environment
-from harl.envs.cascade_reservoir.reservoir_physics import ReservoirPhysics
-from harl.envs.cascade_reservoir.reward import OperationReward, reward_settings
-from harl.envs.cascade_reservoir.training_metrics import step_record, StepMetricsWriter
+from reservoir_rl.envs.cascade_reservoir.action_diagnostics import CorrectionDiagnostics
+from reservoir_rl.envs.cascade_reservoir.batched_physics import batched_transition
+from reservoir_rl.envs.cascade_reservoir.data_loader import CascadeData, IDS
+from reservoir_rl.envs.cascade_reservoir.episodes import episode_environment
+from reservoir_rl.envs.cascade_reservoir.reservoir_physics import ReservoirPhysics
+from reservoir_rl.envs.cascade_reservoir.reward import OperationReward, reward_settings
+from reservoir_rl.envs.cascade_reservoir.training_metrics import step_record, StepMetricsWriter
 
 
 class TwoStageConstraintsTest(unittest.TestCase):
@@ -32,7 +32,7 @@ class TwoStageConstraintsTest(unittest.TestCase):
 
     def dispatch(self, actions, **kwargs):
         return ReservoirPhysics(self.data, self.config).transition(
-            self.storage, np.zeros(5), np.array(actions), release_bounds=self.csv, **kwargs)
+            self.storage, np.zeros(5), np.array(actions), release_bounds=self.csv if self.config.get("action_constraint_mode") == "two_stage" else None, **kwargs)
 
     def test_projection_reward_and_downstream_receives_execution(self):
         self.data.guaranteed_output_mw[0] = 40.
@@ -195,10 +195,10 @@ class TwoStageConstraintsTest(unittest.TestCase):
 
     def test_configured_environment_batch_and_persisted_decision(self):
         root = Path(__file__).resolve().parents[1]
-        cfg = yaml.safe_load((root/'harl/configs/envs_cfgs/cascade_reservoir.yaml').read_text())
+        cfg = yaml.safe_load((root/'reservoir_rl/configs/envs_cfgs/cascade_reservoir.yaml').read_text())
         cfg['action_constraint_mode'] = 'two_stage'
-        experiment = yaml.safe_load((root/'harl/configs/algos_cfgs/happo_cascade.yaml').read_text())['experiment']
-        data = CascadeData(root/'data/cascade_reservoir_new', cfg, experiment)
+        experiment = yaml.safe_load((root/'reservoir_rl/configs/algos_cfgs/happo_cascade.yaml').read_text())['experiment']
+        data = CascadeData(root/'data/cascade_reservoir_new7', cfg, experiment)
         env = episode_environment(data, cfg, [data.training_years[0]], 1, 100)
         commands = np.array([0, 25, 50, 75, 99])
         obs = env.actor_observations()

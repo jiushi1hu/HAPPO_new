@@ -1,6 +1,6 @@
 """Three ecological-flow violation analyses from saved inference checkpoints.
 
-The analyses reuse the frozen replay in ``harl.envs.cascade_reservoir.checkpoint``
+The analyses reuse the frozen replay in ``reservoir_rl.envs.cascade_reservoir.checkpoint``
 and the same-state attainability diagnostics in
 ``analysis.dispatch_diagnostics.feasibility``:
 
@@ -37,9 +37,9 @@ if str(ROOT) not in sys.path:
 import numpy as np
 
 from analysis.dispatch_diagnostics.feasibility import analyze_transition
-from harl.envs.cascade_reservoir.checkpoint import load_checkpoint
-from harl.envs.cascade_reservoir.data_loader import IDS
-from harl.envs.cascade_reservoir.episodes import episode_environment
+from reservoir_rl.envs.cascade_reservoir.checkpoint import load_checkpoint
+from reservoir_rl.envs.cascade_reservoir.data_loader import IDS
+from reservoir_rl.envs.cascade_reservoir.episodes import episode_environment
 
 
 DAILY_CSV = 'daily_violations.csv'

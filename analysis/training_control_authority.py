@@ -14,8 +14,8 @@ from pathlib import Path
 
 import numpy as np
 
-from harl.envs.cascade_reservoir.data_loader import IDS
-from harl.envs.cascade_reservoir.dispatch_kernel import FLOW_TOLERANCE
+from reservoir_rl.envs.cascade_reservoir.data_loader import IDS
+from reservoir_rl.envs.cascade_reservoir.dispatch_kernel import FLOW_TOLERANCE
 
 
 COLUMNS = ('seed', 'episode', 'episode_step', 'date', 'reservoir_id',
@@ -120,7 +120,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('run_directory', type=Path)
     parser.add_argument('--data-dir', type=Path,
-                        default=Path(__file__).resolve().parents[1] / 'data/cascade_reservoir_new')
+                        default=Path(__file__).resolve().parents[1] / 'data/cascade_reservoir_new7')
     args = parser.parse_args()
     root = args.run_directory
     episodes = {}

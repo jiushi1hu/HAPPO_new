@@ -2,7 +2,7 @@ import unittest
 
 import torch
 
-from harl.models.base.distributions import OrderedGaussian
+from reservoir_rl.models.base.distributions import OrderedGaussian
 
 
 class OrderedActorTest(unittest.TestCase):

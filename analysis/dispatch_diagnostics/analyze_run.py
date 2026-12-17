@@ -1,6 +1,6 @@
 """Replay saved final policies and diagnose same-state ecological-flow attainability.
 
-This analysis lives outside harl/examples so it cannot change the implementation
+This analysis lives outside reservoir_rl/examples so it cannot change the implementation
 fingerprint required by existing inference checkpoints. No training occurs.
 """
 import argparse
@@ -19,9 +19,9 @@ if str(ROOT) not in sys.path:
 import numpy as np
 import torch
 
-from harl.envs.cascade_reservoir.checkpoint import load_checkpoint
-from harl.envs.cascade_reservoir.data_loader import IDS
-from harl.envs.cascade_reservoir.episodes import episode_environment
+from reservoir_rl.envs.cascade_reservoir.checkpoint import load_checkpoint
+from reservoir_rl.envs.cascade_reservoir.data_loader import IDS
+from reservoir_rl.envs.cascade_reservoir.episodes import episode_environment
 from analysis.dispatch_diagnostics.feasibility import analyze_transition, CLASSIFICATION_DEFINITIONS
 
 

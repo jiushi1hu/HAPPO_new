@@ -52,3 +52,49 @@ Reward accounting retains gamma. Global, system and legacy scalar rewards repeat
 across five daily CSV records and are counted once per day; mixed rewards remain
 reservoir-specific. Saved critic values estimate returns rather than marginal
 water prices.
+# Closed-loop minimum-compliant benchmark
+
+`minimum_compliant.py` evaluates the original checkpoint and a repaired policy
+on the checkpoint's saved 1,825-day evaluation sequence. It pairs stochastic
+arms with the same uniform draw for each day and reservoir. Each repaired arm
+proposes commands from its **own** current observations, processes the
+reservoirs upstream to downstream, and executes only the validated joint action.
+If a reservoir falls short under the current joint proposal, the benchmark
+tries all 100 bins in the complete batched dispatch kernel. It selects the least
+executed release that meets guaranteed output and the 0.03 correction tolerance.
+If none qualifies, that reservoir's proposed command is retained. The benchmark
+uses the unchanged environment reward and is an evaluation-only diagnostic.
+
+```sh
+python -B analysis/dispatch_diagnostics/minimum_compliant.py \
+  --checkpoint /path/to/update_000100.pt \
+  --training-log /path/to/training.jsonl \
+  --output /path/to/new_output_directory \
+  --stochastic-seeds 7301 7302 7303
+```
+
+The tool verifies its original argmax arm against the archived evaluation.
+Outputs include daily storage, releases and shortfalls, per-reservoir and
+system comparisons, and complete episode aggregates. System returns use the
+environment's Eq. (19) accounting. Reservoir returns use the individual mixed
+rewards. Both are discounted with the checkpoint's gamma.
+
+## Offline scheduling benchmark
+
+Run `offline_schedule.py` with `--checkpoint`, `--output` and optionally
+`--training-log` to verify the archived original evaluation. Choose
+`--mapping legacy` for legacy dispatch or `--mapping checkpoint` to use
+the recorded mapping. In either case, the original actor and minimum-compliant
+warm starts are evaluated with the same mapping as the search. If the requested
+mapping differs from the saved one, this is a transfer evaluation.
+
+The search uses complete 1,825-day discrete schedules, repropagates storage
+through the full cascade dispatch kernel, and checks each reported schedule
+again in the scalar environment. Objective A maximizes discounted Eq. (19).
+Objective B minimizes the number of guaranteed-output violations, breaking
+ties by deficit energy and then system return. Initialization screens the two
+policy warm starts and one constant schedule for each of the 100 bins. Each objective has a free
+terminal run and two runs that match each warm start's terminal inventory
+within `--terminal-tolerance-m3` at each reservoir. Use `--rounds` and
+`--batch` to set the evaluation budget. These are perfect-foresight
+heuristic incumbents. The search provides no global optimality bound.

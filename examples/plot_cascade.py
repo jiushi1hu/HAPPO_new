@@ -8,10 +8,10 @@ import sys
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT))
 from examples import plot_cascade_parallel as legacy
-from harl.common.advantages import NORMALIZATION_LABELS, SYSTEM_NORMALIZATION_LABELS, advantage_mode
+from reservoir_rl.common.advantages import (
+    NORMALIZATION_LABELS, SYSTEM_NORMALIZATION_LABELS, SYSTEM_BY_RESERVOIR, advantage_mode, learning_objective)
 
 
 COLOR = '#2563eb'
@@ -85,8 +85,8 @@ def _validate_validation_windows(windows, settings):
         raise ValueError('Periodic evaluation overlaps training years')
     if years & set(settings['evaluation_source_years']):
         raise ValueError('Periodic evaluation overlaps final test years')
-    if window['episode_horizon_days'] != settings['episode_horizon_days']:
-        raise ValueError('Validation horizon differs from the configured episode horizon')
+    if window['episode_horizon_days'] != 365 * len(window['source_years']):
+        raise ValueError('Validation horizon must cover all validation source years')
     return legacy.window_signature(windows)
 
 
@@ -173,15 +173,6 @@ def _observation_dimensions(run):
         expected_critic, raw_dim, state_size = CASCADE_OBSERVATION_LAYOUTS[actor_layout]
         if not has_forecast:
             raise ValueError('The cascade actor observation layout requires the inflow forecast input hash')
-        horizon_layouts = {
-            'concatenated_five_actor_observations_v2': 'concatenated_five_actor_observations_with_remaining_horizon_v1',
-            'concatenated_five_actor_observations_v3': 'concatenated_five_actor_observations_with_remaining_horizon_v2',
-            'concatenated_five_actor_observations_v4': 'concatenated_five_actor_observations_with_remaining_horizon_v3',
-        }
-        if (expected_critic in horizon_layouts and
-                run['comparison_context']['shared_settings']['physical_config'].get('critic_remaining_horizon', False)):
-            expected_critic = horizon_layouts[expected_critic]
-            state_size += 1
         if critic_layout != expected_critic:
             raise ValueError('The cascade actor observation layout requires the matching critic state layout')
         if architecture.get('critic_state_size') != state_size:
@@ -223,7 +214,8 @@ def _validate_architecture(run):
             raise ValueError('learning_objective must be a mapping')
         layout = objective.get('critic_reward_layout')
         legacy_layout = layout == 'mixed_by_reservoir_then_legacy_team'
-        if layout not in ('system_reward', 'system_value_mixed_actor_rewards', 'mixed_by_reservoir', 'mixed_by_reservoir_then_legacy_team'):
+        if layout not in ('system_reward', 'system_value_mixed_actor_rewards', 'mixed_by_reservoir',
+                          'mixed_by_reservoir_then_legacy_team', SYSTEM_BY_RESERVOIR):
             raise ValueError('Unsupported HAPPO learning reward layout')
         normalization = NORMALIZATION_LABELS[advantage_mode(
             settings.get('algo', {}), legacy_all_rows=not legacy_layout)]
@@ -238,6 +230,10 @@ def _validate_architecture(run):
                 normalization=SYSTEM_NORMALIZATION_LABELS[advantage_mode(settings['algo'])])
         if layout == 'system_value_mixed_actor_rewards':
             expected_objective.update(advantage_source='shared_v_per_a', actor_value_channels=[0]*5)
+        if layout == SYSTEM_BY_RESERVOIR:
+            expected_objective = learning_objective(settings['algo'])
+            if expected_objective['critic_reward_layout'] != layout:
+                raise ValueError('System reward layout requires the saved system ablation setting')
         # Earlier runs used a generation-only global term in the same layout.
         current_objective = dict(expected_objective)
         current_objective['reward_formula'] = expected_objective['reward_formula'].replace(
@@ -369,7 +365,7 @@ def _held_out(run):
         raise ValueError('No completed held-out HAPPO evaluation')
     test_years = run['comparison_context']['shared_settings']['evaluation_source_years']
     for row in rows:
-        if row.get('source_years') != test_years:
+        if row.get('source_years') != test_years[:(row['episode_horizon_days'] + 364)//365]:
             raise ValueError('Final test trajectory differs from the ordered held-out test years')
         if row['episode_horizon_days'] != run['episode_horizon_days']:
             raise ValueError('Final test horizon differs from the configured episode horizon')

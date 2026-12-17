@@ -29,3 +29,5 @@ venv/
 .env
 .vscode/
 .idea/
+
+*.egg-info/

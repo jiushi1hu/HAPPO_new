@@ -227,7 +227,7 @@ def main(argv=None):
     args.output.mkdir(parents=True, exist_ok=True)
 
     from examples import train_cascade
-    from harl.envs.cascade_reservoir.dispatch_kernel import validate_feasibility_mode
+    from reservoir_rl.envs.cascade_reservoir.dispatch_kernel import validate_feasibility_mode
 
     for mode in MODES:
         validate_feasibility_mode(mode)

@@ -7,23 +7,25 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import yaml
-from harl.models.base.distributions import ACTION_HEADS
-from harl.common.advantages import NORMALIZATION_LABELS, advantage_mode
-from harl.algorithms.critics.v_critic import validate_value_normalization
-from harl.envs.cascade_reservoir.data_loader import (
+from reservoir_rl.models.base.distributions import ACTION_HEADS
+from reservoir_rl.common.advantages import LEARNING_REWARD_SOURCES, NORMALIZATION_LABELS, advantage_mode
+from reservoir_rl.common.valuenorm import VALUE_NORMALIZATION_MODES, value_normalization_mode
+from reservoir_rl.envs.cascade_reservoir.data_loader import (
     CascadeData, HEAD_MODELS, resolve_year_split, validate_service_scale)
-from harl.envs.cascade_reservoir.episodes import positive_integer
-from harl.envs.cascade_reservoir.reward import reward_settings, validate_discount_factor
-from harl.envs.cascade_reservoir.level_ramp import daily_level_ramp_limits
-from harl.envs.cascade_reservoir.dispatch_kernel import (
+from reservoir_rl.envs.cascade_reservoir.cascade_reservoir_env import OBSERVATION_NORMALIZATIONS
+from reservoir_rl.envs.cascade_reservoir.episodes import positive_integer
+from reservoir_rl.envs.cascade_reservoir.reward import reward_settings, validate_discount_factor
+from reservoir_rl.envs.cascade_reservoir.level_ramp import daily_level_ramp_limits
+from reservoir_rl.envs.cascade_reservoir.dispatch_kernel import (
     FEASIBILITY_MODES, validate_feasibility_mode)
-from harl.envs.cascade_reservoir.training_sampler import SAMPLING_MODES, validate_sampling_mode
-from harl.runners.cascade_reservoir_runner import validate_gae_lambda, validate_seed
+from reservoir_rl.envs.cascade_reservoir.training_sampler import SAMPLING_MODES, validate_sampling_mode
+from reservoir_rl.runners.collector import validate_gae_lambda, validate_seed
+from reservoir_rl.runners.di_engine_runner import GAE_UPDATE_MODES, gae_update_mode
 from examples.train_cascade_parallel import run_parallel_experiment
 
 
 def load_configuration():
-    directory = ROOT/'harl/configs'
+    directory = ROOT/'reservoir_rl/configs'
     def read(relative):
         return yaml.safe_load((directory/relative).read_text(encoding='utf-8'))
     return read('algos_cfgs/happo_cascade.yaml'), read('envs_cfgs/cascade_reservoir.yaml')
@@ -31,10 +33,9 @@ def load_configuration():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--training-backend', choices=('harl', 'di_engine'), default='harl')
     parser.add_argument('--algorithm', choices=('happo',), default='happo',
                         help='Train HAPPO (default)')
-    parser.add_argument('--data-dir',type=Path,default=ROOT/'data/cascade_reservoir_new')
+    parser.add_argument('--data-dir',type=Path,default=ROOT/'data/cascade_reservoir_new7')
     parser.add_argument('--episodes',type=int,help='Completed multi-year episodes per seed (default: 300)')
     parser.add_argument('--episode-days',type=int,help='Daily decisions per episode (default: 1825)')
     parser.add_argument('--parallel-envs',type=int,help='Independent worker environments (default: 6)')
@@ -48,30 +49,36 @@ def main(argv=None):
     parser.add_argument('--validation-years',nargs='+',type=int,metavar='YEAR',
                         help='Exactly five consecutive validation years')
     parser.add_argument('--seeds',nargs='+',type=int)
-    parser.add_argument('--action-distribution', choices=tuple(ACTION_HEADS))
+    parser.add_argument('--action-distribution', choices=('categorical',))
     parser.add_argument('--hidden-layer-norm', choices=('true', 'false'),
                         help='Apply LayerNorm after each Actor and Critic hidden activation (paper setting: false)')
-    parser.add_argument('--critic_mode', choices=('global', 'per_reservoir', 'shared_v_per_a'),
-                        help='Select scalar system GAE, five independent mixed-return critics (default), or individual GAE with a shared system value')
+    parser.add_argument('--critic_mode', choices=('per_reservoir',),
+                        help='Five independent centralized critics')
+    parser.add_argument('--learning-reward-source', choices=LEARNING_REWARD_SOURCES,
+                        help='Eq. (11) individual mixed rewards (default) or Eq. (19) system reward ablation')
+    parser.add_argument('--value-normalization', choices=VALUE_NORMALIZATION_MODES,
+                        help='Centered shared (default) or per-reservoir, native DI-engine std-only, or disabled')
     parser.add_argument('--action-bins',type=int,help='Discrete actions per reservoir (default: 100)')
-    parser.add_argument('--observation-normalization', choices=('original', 'bounded'),
-                        help='Hybrid observation encoding (default: original). Bounded uses fixed physical and training references instead of the original flow options.')
+    parser.add_argument('--observation-normalization', choices=OBSERVATION_NORMALIZATIONS,
+                        help='Hybrid observations (default: original). Balanced uses smooth median-scaled flow features.')
     parser.add_argument('--flow-normalization', choices=('baseline', 'release_capacity', 'forecast_zscore'),
                         help='Scale forecasts using observed-flow moments, release capacity, or training forecast moments')
     parser.add_argument('--flow-observation-scale', type=float,
                         help='Common capacity multiplier (default: 1); also applies to forecasts in release_capacity mode')
     parser.add_argument('--gamma',type=float,help='Discount factor in [0,1]; 1 gives undiscounted episode return')
     parser.add_argument('--gae-lambda',type=float,help='GAE trace parameter in [0,1]')
-    parser.add_argument('--advantage-normalization', choices=tuple(NORMALIZATION_LABELS),
+    parser.add_argument('--gae-update-mode', choices=GAE_UPDATE_MODES,
+                        help='Recompute GAE each PPO epoch (default) or fix rollout advantages and targets')
+    parser.add_argument('--advantage-normalization', choices=('none',),
                         help='Actor advantage preprocessing (paper setting: none)')
-    parser.add_argument('--critic-remaining-horizon', action='store_true',
-                        help='Append remaining episode days / episode length to the Critic input')
     parser.add_argument('--partial-episode-bootstrap', action='store_true',
                         help='Bootstrap training cutoffs from the next chronological training state')
     parser.add_argument('--ppo-epochs',type=int,help='Actor optimization epochs per collection round')
     parser.add_argument('--head-model',choices=HEAD_MODELS)
+    parser.add_argument('--release-mapping-mode', choices=('legacy', 'csv'), default='legacy',
+                        help='Map actions using daily storage balance (legacy) or dated release bounds (csv)')
     parser.add_argument('--action-constraint-mode', choices=('engineering', 'two_stage'),
-                        help='Use engineering capacity with soft services (default), or explicitly select service projection')
+                        help='Use daily water balance and engineering capacity with soft services (default), or explicitly select service projection')
     parser.add_argument('--feasibility-mode',choices=FEASIBILITY_MODES,
                         help='Release feasibility: backward (original downstream-to-upstream propagation) '
                              'or forward_local (ablation without propagation)')
@@ -89,11 +96,8 @@ def main(argv=None):
     parser.set_defaults(reward_penalties=None)
     parser.add_argument('--check-data-only',action='store_true',
                         help='Check data, episode calendars and observations without training')
-    parser.add_argument('--diagnostics',action='store_true',help='Record learning signals on collected training episodes')
     parser.add_argument('--verbose-console',action='store_true',
                         help='Also print full configuration and JSON diagnostics; default console shows concise progress')
-    parser.add_argument('--trajectory-diagnostics',action='store_true',
-                        help='Link all five reservoirs daily physics to frozen own values/advantages; implies --diagnostics and requires --episode-log')
     checkpoint_flags = parser.add_mutually_exclusive_group()
     checkpoint_flags.add_argument('--save-checkpoints',dest='save_checkpoints',action='store_true',
                         help='Save actors, critic and ValueNorm (default with --episode-log)')
@@ -120,8 +124,8 @@ def main(argv=None):
         parser.error('--plot-output requires plotting; remove --no-plot')
     if args.figures_only and (args.plot_output is None or args.episode_log is not None):
         parser.error('--figures-only requires --plot-output and excludes --episode-log')
-    if (args.trajectory_diagnostics or args.save_checkpoints) and args.episode_log is None:
-        parser.error('--trajectory-diagnostics and --save-checkpoints require --episode-log')
+    if args.save_checkpoints and args.episode_log is None:
+        parser.error('--save-checkpoints requires --episode-log')
     if args.save_round_actors and not args.save_checkpoints:
         parser.error('--save-round-actors requires --save-checkpoints')
     if args.checkpoint_interval < 0:
@@ -129,10 +133,11 @@ def main(argv=None):
     if args.checkpoint_interval and not args.save_checkpoints:
         parser.error('--checkpoint-interval requires --save-checkpoints')
     config, physical = load_configuration()
+    if args.release_mapping_mode == 'csv':
+        physical['release_mapping_mode'] = 'csv'
     exp, train, model, algo = (config[key] for key in ('experiment','train','model','algo'))
-    for name in ('critic_remaining_horizon', 'partial_episode_bootstrap'):
-        if getattr(args, name):
-            physical[name] = True
+    if args.partial_episode_bootstrap:
+        physical['partial_episode_bootstrap'] = True
     for name in ('episodes','log_interval','seeds','window_sampling'):
         value = getattr(args,name)
         if value is not None:
@@ -148,6 +153,12 @@ def main(argv=None):
         exp.pop('evaluation_labels',None)
     if args.critic_mode is not None:
         algo['critic_mode'] = args.critic_mode
+    if args.learning_reward_source is not None:
+        algo['learning_reward_source'] = args.learning_reward_source
+    if args.value_normalization is not None:
+        train['value_normalization'] = args.value_normalization
+    train['value_normalization'] = value_normalization_mode(train)
+    train['use_valuenorm'] = train['value_normalization'] != 'none'
     if args.flow_normalization is not None:
         physical['flow_normalization'] = args.flow_normalization
     if args.observation_normalization is not None:
@@ -162,6 +173,8 @@ def main(argv=None):
         algo['advantage_normalization'] = args.advantage_normalization
     if args.ppo_epochs is not None:
         algo['ppo_epoch'] = args.ppo_epochs
+    if args.gae_update_mode is not None:
+        algo['gae_update_mode'] = args.gae_update_mode
     if args.head_model is not None:
         physical['head_model'] = args.head_model
     if args.action_constraint_mode is not None:
@@ -197,9 +210,9 @@ def main(argv=None):
             raise ValueError('Categorical control requires at least two action bins')
         algo['gamma'] = validate_discount_factor(algo['gamma'] if args.gamma is None else args.gamma)
         algo['gae_lambda'] = validate_gae_lambda(algo['gae_lambda'] if args.gae_lambda is None else args.gae_lambda)
+        algo['gae_update_mode'] = gae_update_mode(algo)
         algo['advantage_normalization'] = advantage_mode(algo)
         algo['ppo_epoch'] = positive_integer(algo['ppo_epoch'], 'ppo_epoch')
-        validate_value_normalization(algo['use_clipped_value_loss'],train['use_valuenorm'])
         for name in ('critic_epoch','actor_num_mini_batch','critic_num_mini_batch'):
             algo[name] = positive_integer(algo[name],name)
         for name in ('actor_num_mini_batch','critic_num_mini_batch'):
@@ -207,34 +220,35 @@ def main(argv=None):
                 raise ValueError(name+' must divide all collected daily transitions')
         if not isinstance(physical.get('use_daily_level_limits'),bool):
             raise ValueError('use_daily_level_limits must be a boolean')
-        if physical.get('observation_normalization', 'original') not in ('original', 'bounded'):
-            raise ValueError('observation_normalization must be original or bounded')
+        if physical.get('observation_normalization', 'original') not in OBSERVATION_NORMALIZATIONS:
+            raise ValueError('observation_normalization must be original, bounded, or balanced')
         for name in ('ecological_flow_scale', 'flow_observation_scale'):
             physical[name] = validate_service_scale(physical.get(name,1.),name)
         daily_level_ramp_limits(physical)
         physical['feasibility_mode'] = validate_feasibility_mode(
             physical.get('feasibility_mode','backward'))
+        if args.release_mapping_mode == 'csv' and (
+                physical.get('action_constraint_mode', 'engineering') != 'engineering'
+                or physical['feasibility_mode'] != 'backward'
+                or not physical['use_daily_level_limits']
+                or not daily_level_ramp_limits(physical).enabled):
+            parser.error('CSV release mapping requires backward feasibility, daily level and ramp limits, and soft services')
         reward_settings(physical)
         split = resolve_year_split(exp)
         exp.update({name:list(values) for name,values in split.items()})
     except ValueError as exc:
         parser.error(str(exc))
-    exp['diagnostics'] = args.diagnostics or args.trajectory_diagnostics
     exp['verbose_console'] = args.verbose_console
-    exp['trajectory_diagnostics'] = args.trajectory_diagnostics
     exp['save_checkpoints'] = args.save_checkpoints
     if args.save_round_actors:
         exp['save_round_actors'] = True
     exp['checkpoint_interval'] = args.checkpoint_interval
-    exp['training_backend'] = args.training_backend
-    if args.training_backend == 'di_engine':
-        if (algo['critic_mode'] != 'per_reservoir' or model['action_distribution'] != 'categorical'
-                or model['action_bins'] != 100 or algo['advantage_normalization'] != 'none'
-                or not train['use_valuenorm'] or not algo['use_gae']):
-            parser.error('di_engine requires per_reservoir critics, categorical 100-bin commands, '
-                         'ValueNorm, GAE and unstandardized advantages')
-        if exp['diagnostics']:
-            parser.error('Frozen-advantage HARL optimizer diagnostics do not describe native epoch-wise GAE')
+    exp['training_backend'] = 'di_engine'
+    if (algo['critic_mode'] != 'per_reservoir' or model['action_distribution'] != 'categorical'
+            or model['action_bins'] != 100 or algo['advantage_normalization'] != 'none'
+            or not algo['use_gae']):
+        parser.error('di_engine requires per_reservoir critics, categorical 100-bin commands, '
+                     'GAE and unstandardized advantages')
     data = CascadeData(args.data_dir,physical,exp)
     return run_parallel_experiment(data, physical, config, args)
 

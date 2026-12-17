@@ -5,10 +5,10 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from harl.envs.cascade_reservoir.data_loader import _load_thresholds
-from harl.envs.cascade_reservoir.periodic_evaluation import _violation_metrics
-from harl.envs.cascade_reservoir.reward import EpisodeRewardMetrics, OperationReward, reward_settings
-from harl.envs.cascade_reservoir.training_metrics import step_record
+from reservoir_rl.envs.cascade_reservoir.data_loader import _load_thresholds
+from reservoir_rl.envs.cascade_reservoir.periodic_evaluation import _violation_metrics
+from reservoir_rl.envs.cascade_reservoir.reward import EpisodeRewardMetrics, OperationReward, reward_settings
+from reservoir_rl.envs.cascade_reservoir.training_metrics import step_record
 
 
 class NavigationFlowTest(unittest.TestCase):

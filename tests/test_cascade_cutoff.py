@@ -8,23 +8,19 @@ import numpy as np
 from gym.spaces import Box
 
 from examples.train_cascade import ROOT, load_configuration
-from harl.common.buffers.on_policy_critic_buffer_ep import OnPolicyCriticBufferEP
-from harl.common.valuenorm import ValueNorm
-from harl.envs.cascade_reservoir.cascade_reservoir_env import actor_observations_from_components
-from harl.envs.cascade_reservoir.checkpoint import load_checkpoint, save_checkpoint
-from harl.envs.cascade_reservoir.data_loader import CascadeData
-from harl.envs.cascade_reservoir.diagnostics import before_update
-from harl.envs.cascade_reservoir.episodes import episode_environment, training_windows
-from harl.envs.cascade_reservoir.learning_signal import learning_signal_report
-from harl.envs.cascade_reservoir.trajectory_diagnostics import TrajectoryDiagnosticsWriter
-from harl.runners.cascade_reservoir_runner import CascadeReservoirRunner
+from reservoir_rl.common.buffers.on_policy_critic_buffer_ep import OnPolicyCriticBufferEP
+from reservoir_rl.common.valuenorm import ValueNorm
+from reservoir_rl.envs.cascade_reservoir.cascade_reservoir_env import (
+    BALANCED_FLOW_INDICES, _balanced_flow, actor_observations_from_components)
+from reservoir_rl.envs.cascade_reservoir.data_loader import CascadeData, balanced_flow_references
+from reservoir_rl.envs.cascade_reservoir.episodes import episode_environment, training_windows
 
 
 class CascadeCutoffTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         args, cls.physical = load_configuration()
-        cls.data = CascadeData(ROOT/'data/cascade_reservoir_new', cls.physical, args['experiment'])
+        cls.data = CascadeData(ROOT/'data/cascade_reservoir_new7', cls.physical, args['experiment'])
 
     def test_release_capacity_normalization(self):
         from copy import copy
@@ -81,7 +77,7 @@ class CascadeCutoffTest(unittest.TestCase):
             actor_observations_from_components(*args, observation_normalization='original'))
 
     def test_bounded_spaces_clipping_accounting_and_bootstrap(self):
-        config = dict(self.physical, observation_normalization='bounded', critic_remaining_horizon=True)
+        config = dict(self.physical, observation_normalization='bounded')
         env = episode_environment(self.data, config, [1965], 1, training_cutoff=True)
         reference = episode_environment(self.data, config, [1965], 2)
         # Deliberately exceed one feature's capacity without altering dispatch inputs.
@@ -90,16 +86,61 @@ class CascadeCutoffTest(unittest.TestCase):
         self.assertEqual(obs[0, 12], 1.)
         for space, row in zip(env.observation_space, obs):
             self.assertTrue(space.contains(row))
-        np.testing.assert_array_equal(env.state()[:110], obs.ravel())
+        self.assertEqual(obs.shape, (5, 22))
+        np.testing.assert_array_equal(env.state(), obs.ravel())
         actions = np.full(5, 49)
         _, shared, *_ = env.step(actions)
         successor, *_ = reference.step(actions)
-        np.testing.assert_array_equal(shared[0, :110], successor.ravel())
+        np.testing.assert_array_equal(shared[0], successor.ravel())
         self.assertTrue(env.share_observation_space[0].contains(shared[0]))
         log = env.observation_clipping_log()['observation_clipping']
         self.assertEqual((log['decision_days'], log['counts'][0][12], log['rates'][0][12]), (1, 1, 1.))
         env.reset()
         self.assertIsNone(env.observation_clipping_log()['observation_clipping']['rates'])
+
+    def test_balanced_references_use_only_training_days(self):
+        external = np.tile(np.arange(1., 6.), (20, 1))
+        forecast = 2.*external
+        training = np.ones(20, dtype=bool)
+        training[9:11] = False
+        expected = balanced_flow_references(external, forecast, training)
+        for actual, reference in zip(expected, ([1, 3, 6, 10, 15],
+                                                [1, 3, 6, 10, 15], [2, 4, 6, 8, 10])):
+            np.testing.assert_array_equal(actual, reference)
+        external[~training] = 1e6
+        # Days 2..10 can see a held-out date within the next seven source days.
+        forecast[2:11] = 1e6
+        for original, changed in zip(expected, balanced_flow_references(external, forecast, training)):
+            np.testing.assert_array_equal(original, changed)
+
+    def test_balanced_flow_shape_sources_and_flood_tail(self):
+        multipliers = np.array([0., .5, 1., 2., 10., 100., 1000.])
+        encoded = _balanced_flow(multipliers, 1.)
+        np.testing.assert_allclose(encoded[:4], [0., 1./3., .5, 2./3.])
+        self.assertTrue((np.diff(encoded.astype(np.float32)) > 0.).all())
+        self.assertTrue(((0. <= encoded) & (encoded < 1.)).all())
+
+        config = dict(self.physical, observation_normalization='balanced')
+        env = episode_environment(self.data, config, [1965], 4)
+        original = episode_environment(self.data, self.physical, [1965], 4)
+        unaffected = sorted(set(range(22)) - set(BALANCED_FLOW_INDICES))
+        for _ in range(4):
+            obs = env.actor_observations()
+            self.assertEqual(obs.shape, (5, 22))
+            np.testing.assert_array_equal(env.state(), obs.ravel())
+            self.assertTrue(env.share_observation_space[0].contains(env.state()))
+            np.testing.assert_array_equal(obs[:, unaffected], original.actor_observations()[:, unaffected])
+            inflow = env.data.external[env.index] + np.r_[0., env.previous_release[:-1]]
+            np.testing.assert_allclose(obs[:, 1], _balanced_flow(inflow, self.data.balanced_inflow_reference))
+            np.testing.assert_allclose(obs[:, 10], _balanced_flow(env.previous_release, self.data.balanced_release_reference))
+            forecast = env.data.inflow_forecast[env.index]
+            np.testing.assert_allclose(obs[:, 2], _balanced_flow(forecast, self.data.balanced_forecast_reference))
+            np.testing.assert_array_equal(obs[1:, 15:17], obs[:-1][:, [10, 2]])
+            np.testing.assert_array_equal(obs[0, 15:17], [0., 0.])
+            env.step(np.full(5, 49))
+            original.step(np.full(5, 49))
+            np.testing.assert_array_equal(env.storage, original.storage)
+            np.testing.assert_array_equal(env.last_transition['mixed_rewards'], original.last_transition['mixed_rewards'])
 
     def test_daily_engineering_projection(self):
         cfg = dict(self.physical, observation_normalization='bounded')
@@ -112,17 +153,19 @@ class CascadeCutoffTest(unittest.TestCase):
             obs = env.step(commands)[0]
             row = env.last_transition
             cap = env.data.release_cap
-            np.testing.assert_array_equal(row['mapping_min'], 0.)
-            np.testing.assert_array_equal(row['mapping_max'], cap)
+            L = np.maximum(0., row['inflow']+(row['storage_start']-row['daily_storage_upper_m3'])/env.physics.dt)
+            U = np.minimum(cap, row['inflow']+(row['storage_start']-row['daily_storage_lower_m3'])/env.physics.dt)
+            np.testing.assert_allclose(row['mapping_min'], L)
+            np.testing.assert_allclose(row['mapping_max'], U)
             lo, hi = row['low'], row['high']
             self.assertTrue(((0 <= lo) & (lo <= hi) & (hi <= cap)).all())
-            b = row['release']/cap
+            b = (row['release']-L)/(U-L)
             self.assertTrue(((0 <= b) & (b <= 1)).all())
             np.testing.assert_allclose(obs[:, 7], commands/99.)
             np.testing.assert_allclose(obs[:, 13], b)
             mag = abs(commands/99.-b)
             np.testing.assert_allclose(row['correction_penalty'], -np.maximum(0., mag-.03))
-            projected = np.clip(cap*bins, lo, hi)/cap
+            projected = (np.clip(L+(U-L)*bins, lo, hi)-L)/(U-L)
             self.assertTrue((abs(bins-projected).min(axis=0) <= .03).all())
             np.testing.assert_allclose(row['inflow'][1:], row['external'][1:]+row['release'][:-1])
             np.testing.assert_allclose(row['storage_end'], row['storage_start']+
@@ -147,7 +190,7 @@ class CascadeCutoffTest(unittest.TestCase):
             np.testing.assert_array_equal(obs[:, others], baseline.actor_observations()[:, others])
 
     def test_annual_evaluation_reconciles_across_source_year_join(self):
-        from harl.envs.cascade_reservoir.evaluation import evaluate_policy
+        from reservoir_rl.envs.cascade_reservoir.evaluation import evaluate_policy
         actor = Mock(args={'action_bins': 100})
         actor.act.return_value = np.array([49])
         rewards = []
@@ -162,7 +205,7 @@ class CascadeCutoffTest(unittest.TestCase):
         self.assertAlmostEqual(result['system_return'], sum(.995**i*r for i, r in enumerate(rewards)))
         self.assertAlmostEqual(first['generation_TWh']+second['generation_TWh'], result['energy_TWh'])
 
-    def test_independent_options_and_physical_successor(self):
+    def test_critic_concatenation_and_physical_successor(self):
         actions = np.arange(5)*15
         reference = episode_environment(self.data, self.physical, [1965], 4)
         np.testing.assert_array_equal(reference.actor_observations()[:, 13], np.zeros(5))
@@ -174,26 +217,20 @@ class CascadeCutoffTest(unittest.TestCase):
             states.append(reference.state())
         reference.reset()
         np.testing.assert_array_equal(reference.actor_observations()[:, 13], np.zeros(5))
-        for horizon in (False, True):
-            for bootstrap in (False, True):
-                config = dict(self.physical, critic_remaining_horizon=horizon,
-                              partial_episode_bootstrap=bootstrap)
-                env = episode_environment(self.data, config, [1965], 3, training_cutoff=bootstrap)
-                for t in range(3):
-                    state = env.state()
-                    self.assertEqual(state.shape, (110+int(horizon),))
-                    np.testing.assert_array_equal(state[:110], states[t])
-                    np.testing.assert_array_equal(env.actor_observations().ravel(), states[t])
-                    if horizon:
-                        self.assertAlmostEqual(state[-1], (3-t)/3)
-                    obs, shared, _, done, infos, _ = env.step(actions+t)
-                self.assertTrue(done.all())
-                self.assertFalse(obs.any())
-                self.assertEqual(infos[0]['terminated'], not bootstrap)
-                self.assertEqual(infos[0]['truncated'], bootstrap)
-                np.testing.assert_array_equal(shared[0,:110], states[3] if bootstrap else np.zeros(110))
-                if horizon:
-                    self.assertEqual(shared[0,-1], 0.)
+        for bootstrap in (False, True):
+            config = dict(self.physical, partial_episode_bootstrap=bootstrap)
+            env = episode_environment(self.data, config, [1965], 3, training_cutoff=bootstrap)
+            for t in range(3):
+                state = env.state()
+                self.assertEqual(state.shape, (110,))
+                np.testing.assert_array_equal(state, states[t])
+                np.testing.assert_array_equal(state, env.actor_observations().ravel())
+                obs, shared, _, done, infos, _ = env.step(actions+t)
+            self.assertTrue(done.all())
+            self.assertFalse(obs.any())
+            self.assertEqual(infos[0]['terminated'], not bootstrap)
+            self.assertEqual(infos[0]['truncated'], bootstrap)
+            np.testing.assert_array_equal(shared[0], states[3] if bootstrap else np.zeros(110))
 
     def test_split_isolation(self):
         self.assertTrue(set(training_windows(self.data, require_successor=True)) <= set(training_windows(self.data)))
@@ -224,91 +261,3 @@ class CascadeCutoffTest(unittest.TestCase):
             np.testing.assert_allclose(cb.returns[-2,:,0], [7., 1.])
             np.testing.assert_allclose(cb.returns[1,:,0], [4.8, 2.4] if gae else [4.5, 1.5], atol=1e-6)
             np.testing.assert_allclose(cb.returns[0,:,0], [1., 1.])
-
-    def test_worker_diagnostics_and_checkpoint(self):
-        self._check_worker_diagnostics_and_checkpoint('per_reservoir')
-
-    def test_shared_value_individual_gae(self):
-        self._check_worker_diagnostics_and_checkpoint('shared_v_per_a')
-
-    def test_system_value_shared_gae(self):
-        self._check_worker_diagnostics_and_checkpoint('global')
-
-    def _check_worker_diagnostics_and_checkpoint(self, mode):
-        args, physical = load_configuration()
-        args['algo']['critic_mode'] = mode
-        physical.update(partial_episode_bootstrap=True, critic_remaining_horizon=True)
-        args['train'].update(episode_length=4, n_rollout_threads=1)
-        args['algo'].update(actor_num_mini_batch=2, critic_num_mini_batch=2)
-        args['experiment'].update(episodes=1, window_sampling='uniform')
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        trace = Path(directory.name)/'trajectory.csv'
-        writer = TrajectoryDiagnosticsWriter(trace)
-        writer.__enter__()
-        self.addCleanup(writer.close)
-        runner = CascadeReservoirRunner(self.data, physical, args, 1, trajectory_log=writer)
-        self.addCleanup(runner.close)
-        runner.collect_batch(1)
-        cb = runner.critic_buffer
-        self.assertEqual(cb.share_obs.shape, (5, 1, 111))
-        before = before_update(runner)
-        report = learning_signal_report(runner, before, before['prediction'])
-        self.assertEqual(report['final_truncated'], [True])
-        np.testing.assert_allclose(before['mc'][-1], cb.rewards[-1])
-        np.testing.assert_allclose(cb.returns[-2], cb.rewards[-1]+cb.gamma*before['next_prediction'][-1], atol=1e-6)
-        writer.write_batch(runner, before)
-        with trace.open() as stream:
-            rows = list(csv.DictReader(stream))
-        shared = mode != 'per_reservoir'
-        self.assertEqual(cb.rewards.shape, (4, 1, 1 if shared else 5))
-        expected = np.zeros((4, 5))
-        for t in reversed(range(4)):
-            for i, row in enumerate(rows[5*t:5*t+5]):
-                channel = 0 if shared else i
-                self.assertEqual(int(row['value_channel']), channel)
-                command = int(row['sampled_action_index'])
-                self.assertEqual(command, int(runner.actor_buffer[i].actions[t,0,0]))
-                self.assertEqual(runner.actor_buffer[i].active_masks[t,0,0], 1.)
-                self.assertAlmostEqual(float(row['sampled_action_log_probability']),
-                                       runner.actor_buffer[i].action_log_probs[t,0,0], places=5)
-                lo, hi = float(row['mapping_min_m3s']), float(row['mapping_max_m3s'])
-                a = command/(runner.action_bins-1)
-                self.assertAlmostEqual(float(row['target_release_m3s']), lo+a*(hi-lo))
-                realized = (float(row['release_m3s'])-lo)/(hi-lo)
-                self.assertAlmostEqual(float(row['realized_action']), realized)
-                self.assertAlmostEqual(float(row['correction_penalty']), -max(0., abs(realized-a)-.03))
-                self.assertEqual(report['actors'][i]['advantage_channel'], 0 if mode == 'global' else i)
-                reward = float(row['system_reward'] if mode == 'global' else row['mixed_reward'])
-                critic_reward = float(row['system_reward']) if shared else reward
-                self.assertAlmostEqual(critic_reward, cb.rewards[t,0,channel], places=5)
-                delta = reward + cb.gamma*before['next_prediction'][t,0,channel] - before['prediction'][t,0,channel]
-                expected[t,i] = delta
-                if t < 3:
-                    expected[t,i] += cb.gamma * cb.gae_lambda * expected[t+1,i]
-                self.assertAlmostEqual(float(row['td_residual']), delta, places=5)
-                self.assertAlmostEqual(float(row['raw_advantage']), expected[t,i], places=5)
-        self.assertEqual(float(rows[-1]['next_state_mask']), 0.)
-        self.assertEqual(float(rows[-1]['bootstrap_mask']), 1.)
-        if mode == 'shared_v_per_a':
-            self.assertGreater(np.ptp(expected[0]), 0.)
-            with patch.object(runner.actor[0], 'train', wraps=runner.actor[0].train) as actor_update, \
-                    patch.object(runner.critic, 'train') as critic_update:
-                runner.train()
-            actor_update.assert_called_once()
-            np.testing.assert_allclose(actor_update.call_args.args[1][:,0,0], expected[:,0], atol=2e-5)
-            critic_update.assert_called_once_with(cb, runner.value_normalizer, update_normalizer_once=True)
-        path = Path(directory.name)/'fixture.pt'
-        runner.update_count = 1  # Serialization fixture; no optimization.
-        save_checkpoint(runner, path)
-        policy = load_checkpoint(path)
-        self.assertTrue(policy.replay(runner.batch_source_years[0])['final_truncated'])
-        capture = Mock(spec=['write'])
-        self.assertFalse(policy.replay([1970], writer=capture)['final_truncated'])
-        if shared:
-            for call in capture.write.call_args_list[-5:]:
-                row = call.args[0]
-                self.assertEqual(row['value_channel'], 0)
-                reward = row['system_reward'] if mode == 'global' else row['mixed_reward']
-                self.assertAlmostEqual(row['learning_reward'], reward)
-                self.assertAlmostEqual(row['replay_gae_advantage'], reward-row['value'])

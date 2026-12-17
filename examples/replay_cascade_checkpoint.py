@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from harl.envs.cascade_reservoir.checkpoint import load_checkpoint, ReplayTraceWriter
+from reservoir_rl.envs.cascade_reservoir.checkpoint import load_checkpoint, ReplayTraceWriter
 
 
 def verify_final(log_path, checkpoint, result):

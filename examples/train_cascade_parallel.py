@@ -9,30 +9,28 @@ import subprocess
 import sys
 
 from examples.plot_action_distribution import figure_paths as action_figure_paths, write_distributions
-from harl.envs.cascade_reservoir.action_diagnostics import CorrectionDiagnostics
-from harl.common.artifact_manifest import sha256_file, verify_artifact_manifest
-from harl.common.advantages import learning_objective as configured_learning_objective
-from harl.envs.cascade_reservoir.episodes import episode_environment, positive_integer, training_windows
-from harl.envs.cascade_reservoir.periodic_evaluation import (
+from reservoir_rl.envs.cascade_reservoir.action_diagnostics import CorrectionDiagnostics
+from reservoir_rl.common.artifact_manifest import sha256_file, verify_artifact_manifest
+from reservoir_rl.common.advantages import learning_objective as configured_learning_objective
+from reservoir_rl.envs.cascade_reservoir.episodes import episode_environment, positive_integer, training_windows
+from reservoir_rl.envs.cascade_reservoir.periodic_evaluation import (
     PERIODIC_EVALUATION_DAYS, select_periodic_window)
-from harl.envs.cascade_reservoir.training_metrics import log_episode, StepMetricsWriter, STEP_METRIC_FIELDS, TWO_STAGE_STEP_FIELDS
-from harl.envs.cascade_reservoir.training_sampler import TrainingWindowSampler, validate_sampling_mode
-from harl.envs.cascade_reservoir.reservoir_physics import InfeasibleCascade
-from harl.envs.cascade_reservoir.trajectory_diagnostics import (
-    TrajectoryDiagnosticsWriter, TRAJECTORY_DIAGNOSTIC_FIELDS)
-from harl.envs.cascade_reservoir.daily_change_diagnostics import (
+from reservoir_rl.envs.cascade_reservoir.training_metrics import log_episode, StepMetricsWriter, STEP_METRIC_FIELDS, TWO_STAGE_STEP_FIELDS
+from reservoir_rl.envs.cascade_reservoir.training_sampler import TrainingWindowSampler, validate_sampling_mode
+from reservoir_rl.envs.cascade_reservoir.reservoir_physics import InfeasibleCascade
+from reservoir_rl.envs.cascade_reservoir.daily_change_diagnostics import (
     DAILY_CHANGE_FIELDS, LEVEL_BOUND_FIELDS, STATISTICS_FIELDS, daily_change_output_paths,
     flatten_output_paths, write_daily_change_csv, write_level_change_statistics_csv)
-from harl.envs.cascade_reservoir.reward import service_requirement_metadata
-from harl.envs.cascade_reservoir.ecological_violations import (
+from reservoir_rl.envs.cascade_reservoir.reward import service_requirement_metadata
+from reservoir_rl.envs.cascade_reservoir.ecological_violations import (
     EcologicalViolationRecorder, write_ecological_results)
-from harl.envs.cascade_reservoir.level_ramp import (
+from reservoir_rl.envs.cascade_reservoir.level_ramp import (
     RampConflictWriter, ensure_ramp_conflict_csv)
-from harl.runners.cascade_reservoir_runner import (
-    CascadeReservoirRunner, value_normalization_update_schedule)
-from harl.envs.cascade_reservoir.cascade_reservoir_env import (
-    ACTOR_OBSERVATION_LAYOUT, CRITIC_STATE_LAYOUT, HORIZON_CRITIC_LAYOUT,
-    actor_observation_features, critic_state_size)
+from reservoir_rl.runners.di_engine_runner import (
+    DIEngineReservoirRunner, DI_ENGINE_VERSION, gae_update_mode, native_policy_class, normalization_schedule)
+from reservoir_rl.common.valuenorm import value_normalization_mode
+from reservoir_rl.envs.cascade_reservoir.cascade_reservoir_env import (
+    ACTOR_OBSERVATION_LAYOUT, ACTOR_OBSERVATION_SIZE, CRITIC_STATE_LAYOUT, CRITIC_STATE_SIZE)
 
 ROOT=Path(__file__).resolve().parents[1]
 PROVENANCE_SCHEMA = 'cascade_run_provenance_v1'
@@ -184,14 +182,6 @@ def save_daily_change_outputs(runners, paths):
             for seed,files in paths.items()}
 
 
-def trajectory_diagnostics_paths(episode_log, seeds, enabled=False):
-    """Optional linked daily learning signals, kept separate from legacy metrics."""
-    if not enabled or episode_log is None:
-        return {}
-    path = Path(episode_log)
-    return {seed: path.with_name(path.stem+'_seed'+str(seed)+'_trajectory.csv') for seed in seeds}
-
-
 def checkpoint_directories(episode_log, seeds, enabled=False):
     """New per-seed directories for inference checkpoints; never training resume."""
     if not enabled or episode_log is None:
@@ -210,15 +200,10 @@ def check_episode_inputs(data,physical,years,days,bins, *, training_cutoff=False
 
 
 def run_parallel_experiment(data, physical, config, args):
-    backend = config['experiment'].get('training_backend', 'harl')
-    runner_class = CascadeReservoirRunner
-    norm_schedule = value_normalization_update_schedule(config['train']['use_valuenorm'])
-    if backend == 'di_engine':
-        from harl.runners.di_engine_runner import (
-            DI_ENGINE_VERSION, DIEngineReservoirRunner, NORMALIZATION_SCHEDULE, native_policy_class)
-        native_policy_class()  # Check the optional dependency before opening output files.
-        runner_class = DIEngineReservoirRunner
-        norm_schedule = NORMALIZATION_SCHEDULE
+    native_policy_class()
+    norm_mode = value_normalization_mode(config['train'])
+    gae_mode = gae_update_mode(config['algo'])
+    norm_schedule = normalization_schedule(norm_mode, gae_mode)
     verbose_console = config['experiment'].get('verbose_console', False)
     if not isinstance(verbose_console, bool):
         raise ValueError('verbose_console must be a boolean')
@@ -234,12 +219,11 @@ def run_parallel_experiment(data, physical, config, args):
     training_samplers={seed:TrainingWindowSampler(data,days,episodes,count,seed,mode=sampling_mode,require_successor=bootstrap)
                        for seed in config['experiment']['seeds']}
     bins=config['model']['action_bins']
-    trajectory_enabled=config['experiment'].get('trajectory_diagnostics',False)
     checkpoints_enabled=config['experiment'].get('save_checkpoints',False)
-    if not isinstance(trajectory_enabled,bool) or not isinstance(checkpoints_enabled,bool):
-        raise ValueError('trajectory_diagnostics and save_checkpoints must be booleans')
-    if (trajectory_enabled or checkpoints_enabled) and args.episode_log is None:
-        raise ValueError('Trajectory diagnostics and checkpoints require --episode-log')
+    if not isinstance(checkpoints_enabled,bool):
+        raise ValueError('save_checkpoints must be boolean')
+    if checkpoints_enabled and args.episode_log is None:
+        raise ValueError('Checkpoints require --episode-log')
     checkpoint_interval=config['experiment'].get('checkpoint_interval',0)
     if (isinstance(checkpoint_interval,bool) or not isinstance(checkpoint_interval,int) or
             checkpoint_interval < 0 or (checkpoint_interval and not checkpoints_enabled)):
@@ -249,7 +233,6 @@ def run_parallel_experiment(data, physical, config, args):
     if two_stage and daily_stem is None:
         daily_stem = args.plot_output or Path('two_stage')
     daily_paths=step_metrics_paths(daily_stem,config['experiment']['seeds'])
-    trajectory_paths=trajectory_diagnostics_paths(args.episode_log,config['experiment']['seeds'],trajectory_enabled)
     checkpoint_dirs=checkpoint_directories(args.episode_log,config['experiment']['seeds'],checkpoints_enabled)
     figures_only = getattr(args, 'figures_only', False)
     figure_paths={} if args.no_plot else plot_output_paths(
@@ -277,7 +260,7 @@ def run_parallel_experiment(data, physical, config, args):
     periodic_window = select_periodic_window(data)
     output_paths=(([] if args.episode_log is None else [args.episode_log])+
                   list(daily_paths.values())+flatten_output_paths(daily_change_paths_by_seed)+
-                  list(figure_paths.values())+list(trajectory_paths.values())+
+                  list(figure_paths.values())+
                   list(checkpoint_dirs.values())+ecological_paths+action_outputs)
     if len({path.resolve() for path in output_paths}) != len(output_paths):
         raise ValueError('Experiment output paths must be distinct')
@@ -293,25 +276,21 @@ def run_parallel_experiment(data, physical, config, args):
     if not args.skip_final_evaluation:
         check_episode_inputs(data,physical,evaluation_years,days,bins)
     check_episode_inputs(data,physical,periodic_window['source_years'],PERIODIC_EVALUATION_DAYS,bins)
-    sources=sorted(list((ROOT/'harl').rglob('*.py'))+list((ROOT/'examples').glob('*.py'))+
-                   list((ROOT/'harl/configs').rglob('*.yaml')))
+    sources=sorted(list((ROOT/'reservoir_rl').rglob('*.py'))+list((ROOT/'examples').glob('*.py'))+
+                   list((ROOT/'reservoir_rl/configs').rglob('*.yaml')))
     if (not isinstance(data.hashes,dict) or not data.hashes or
             any(not isinstance(key,str) or not isinstance(value,str) or not value
                 for key,value in data.hashes.items())):
         raise ValueError('Run configuration requires nonempty input data_hashes')
     learning_objective = configured_learning_objective(config['algo'])
     critic_dim = max(learning_objective['actor_value_channels']) + 1
-    daily_limits=physical.get('use_daily_level_limits',True)
-    raw_observation_dim=len(actor_observation_features(daily_limits))
-    horizon=physical.get('critic_remaining_horizon',False)
-    actor_architecture=dict(parameter_sharing=False,network_count=5,optimizer_count=5,
-        raw_observation_dim=raw_observation_dim,network_observation_dim=raw_observation_dim,
+    actor_architecture=dict(parameter_sharing=False,network_count=5,optimizer_count=1,
+        raw_observation_dim=ACTOR_OBSERVATION_SIZE,network_observation_dim=ACTOR_OBSERVATION_SIZE,
         identity_features='implicit_in_separate_actor',critic_output_dim=critic_dim,
         hidden_layer_norm=config['model'].get('hidden_layer_norm', False),
         critic_network_count=critic_dim, critic_outputs_per_network=1,
         actor_observation_layout=ACTOR_OBSERVATION_LAYOUT,
-        critic_state_layout=HORIZON_CRITIC_LAYOUT if horizon else CRITIC_STATE_LAYOUT,
-        critic_state_size=critic_state_size(daily_limits, horizon))
+        critic_state_layout=CRITIC_STATE_LAYOUT, critic_state_size=CRITIC_STATE_SIZE)
     comparison_context=json.loads(json.dumps(dict(shared_settings=dict(
         episode_horizon_days=days,parallel_environments=count,episodes_per_seed=episodes,
         gamma=config['algo']['gamma'],action_bins=bins,seeds=config['experiment']['seeds'],
@@ -322,18 +301,21 @@ def run_parallel_experiment(data, physical, config, args):
         device=config['device'],train=config['train'],model=config['model'],algo=config['algo']),
         data_hashes=data.hashes),sort_keys=True,allow_nan=False))
     metadata=dict(record_type='run_configuration',collection_mode='five_year_parallel',
-        algorithm=CascadeReservoirRunner.algorithm_name,
-        training_backend=backend, value_normalization_update=norm_schedule,
+        algorithm=DIEngineReservoirRunner.algorithm_name,
+        training_backend='di_engine', value_normalization_update=norm_schedule,
+        value_normalization=norm_mode,
+        learning_reward_source=config['algo'].get('learning_reward_source', 'individual_mixed'),
         learning_reward_architecture=dict(alpha=0.5,
             actor_reward=learning_objective['reward_formula'],
             local_reward='own power / installed capacity + signed action correction penalty - weighted relative ecological-flow and guaranteed-output deficits; '
                 'service costs are disabled when reward penalties are disabled',
             global_reward='total power / total installed capacity - sum(weighted relative navigation-flow deficits)',
             system_reward='0.5 * sum(local rewards) + 0.5 * global reward',
-            critic=('one centralized network with one system-return output' if critic_dim == 1 else 'five independent centralized scalar critics, one per mixed return'),
+            critic=('five independent centralized scalar critics, each targeting the system return'
+                    if learning_objective['advantage_source'] == 'per_reservoir_system' else
+                    'five independent centralized scalar critics, one per mixed return'),
             actor_advantages=learning_objective['advantage_source'],
-            actor_advantage_channels=([0]*5 if learning_objective['advantage_source'] == 'common_system'
-                                      else list(range(5))),
+            actor_advantage_channels=learning_objective['actor_value_channels'],
             return_metrics=dict(evaluator_return='discounted legacy team return',
                 system_evaluator_return='discounted system return',
                 undiscounted_system_evaluator_return='sum of daily system rewards',
@@ -367,18 +349,6 @@ def run_parallel_experiment(data, physical, config, args):
             violation_rate_units='fraction (plots display percent)',
             role='validation-only learning diagnostics;' 'held-out years are reserved for final evaluation'),
         figure_paths={name:str(path.resolve()) for name,path in figure_paths.items()},
-        trajectory_diagnostics=dict(enabled=trajectory_enabled,
-            scope='collected training trajectories only; one row per day, environment lane and reservoir',
-            files={str(seed):str(path.resolve()) for seed,path in trajectory_paths.items()},
-            columns=list(TRAJECTORY_DIAGNOSTIC_FIELDS),
-            values='frozen before optimization and before ValueNorm statistics change',
-            advantages=learning_objective['normalization'],
-            actor_temporal_weighting='uniform_rollout_rows',
-            episode_time_weight='always 1.0; column retained for CSV compatibility',
-            policy_objective_weight='policy active mask only',
-            monte_carlo='realized sampled reward-to-go, not true expected values or true advantages',
-            summary_windows=['all_days','first_14_days','october_may'],
-            updates='observational only; no reward, action, optimizer or normalization changes'),
         policy_checkpoints=dict(enabled=checkpoints_enabled, interval_updates=checkpoint_interval,
             directories={str(seed):str(path.resolve()) for seed,path in checkpoint_dirs.items()},
             schedule='final completed update and every N updates if interval is positive',
@@ -427,12 +397,11 @@ def run_parallel_experiment(data, physical, config, args):
         service_requirements=service_requirement_metadata(data),
         data_hashes=data.hashes,
         source_code_hashes={str(path.relative_to(ROOT)):hashlib.sha256(path.read_bytes()).hexdigest() for path in sources})
-    if backend == 'di_engine':
-        actor_architecture['optimizer_count'] = 1  # Five parameter groups, updated sequentially.
-        metadata['native_learner'] = dict(package='DI-engine', version=DI_ENGINE_VERSION,
-            recompute_adv=True, use_clipped_value_loss=True, agent_order=list(range(5)),
-            value_normalization=norm_schedule, actor_critic_update='both_per_minibatch',
-            initialization='same preinitialized reservoir networks as HARL')
+    metadata['native_learner'] = dict(package='DI-engine', version=DI_ENGINE_VERSION,
+        recompute_adv=gae_mode == 'recompute', gae_update_mode=gae_mode,
+        use_clipped_value_loss=True, agent_order=list(range(5)),
+        value_normalization=norm_schedule, actor_critic_update='both_per_minibatch',
+        initialization='orthogonal reservoir network initialization')
     metadata['comparison_context']=comparison_context
     metadata['actor_architecture']=actor_architecture
     metadata['learning_objective']=learning_objective
@@ -462,7 +431,6 @@ def run_parallel_experiment(data, physical, config, args):
                 outputs.enter_context(diag_summary.open('x', encoding='utf-8', newline='')))
         stream=None
         daily_writers={}
-        trajectory_writers={}
         conflict_writers={seed:RampConflictWriter(files['ramp_conflicts_csv'], seed)
                           for seed,files in daily_change_paths_by_seed.items()}
         for writer in conflict_writers.values():
@@ -470,8 +438,6 @@ def run_parallel_experiment(data, physical, config, args):
         if args.episode_log is not None:
             args.episode_log.parent.mkdir(parents=True,exist_ok=True)
             stream=outputs.enter_context(args.episode_log.open('x',encoding='utf-8'))
-            trajectory_writers={seed:outputs.enter_context(TrajectoryDiagnosticsWriter(path))
-                                for seed,path in trajectory_paths.items()}
         if daily_paths:
             daily_stem.parent.mkdir(parents=True, exist_ok=True)
             daily_writers={seed:StepMetricsWriter(outputs.enter_context(
@@ -479,10 +445,9 @@ def run_parallel_experiment(data, physical, config, args):
         log_episode(metadata,stream,console=verbose_console)
         runners=[]
         for seed in config['experiment']['seeds']:
-            runner=runner_class(data,physical,config,seed,episode_log=stream,
+            runner=DIEngineReservoirRunner(data,physical,config,seed,episode_log=stream,
                                           step_log=daily_writers.get(seed),periodic_window=periodic_window,
                                           training_sampler=training_samplers[seed],
-                                          trajectory_log=trajectory_writers.get(seed),
                                           checkpoint_dir=checkpoint_dirs.get(seed),
                                           ramp_conflict_log=conflict_writers.get(seed),
                                           correction_diagnostics=correction_diagnostics)
@@ -569,7 +534,7 @@ def run_parallel_experiment(data, physical, config, args):
             histories=[runner.training_history for runner in runners],
             evaluation_histories=[runner.periodic_evaluation_history for runner in runners],
             final_evaluations=evaluations,
-            algorithm=CascadeReservoirRunner.algorithm_name,comparison_context=comparison_context,
+            algorithm=DIEngineReservoirRunner.algorithm_name,comparison_context=comparison_context,
             actor_architecture=actor_architecture,learning_objective=learning_objective,
             run_id=metadata['run_id'],provenance=metadata['provenance'],
             daily_change_diagnostics=dict(enabled=bool(daily_change_files),
@@ -590,7 +555,7 @@ def run_parallel_experiment(data, physical, config, args):
         if artifact_manifest_path is not None:
             generated=([args.episode_log] if args.episode_log is not None else []) + \
                 list(daily_paths.values())+flatten_output_paths(daily_change_paths_by_seed) + \
-                list(figure_paths.values())+list(trajectory_paths.values())+list(checkpoint_dirs.values()) + \
+                list(figure_paths.values())+list(checkpoint_dirs.values()) + \
                 ecological_paths+action_outputs
             write_artifact_manifest(artifact_manifest_path,metadata['provenance'],generated)
             if args.episode_log is not None:
